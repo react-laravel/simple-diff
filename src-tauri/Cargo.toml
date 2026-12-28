@@ -1,6 +1,6 @@
 [package]
 name = "simple-diff"
-version = "0.1.1"
+version = "0.1.2"
 description = "A Beyond Compare-like file and directory comparison tool"
 authors = ["sam"]
 license = "MIT"
