@@ -7,6 +7,82 @@ use sha2::{Digest, Sha256};
 use crate::path_utils::normalize_relative;
 use crate::types::{FileEntry, SourceConfig};
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+  use std::path::Component;
+  let mut parts: Vec<Component<'_>> = Vec::new();
+  for component in path.components() {
+    match component {
+      Component::Prefix(_) | Component::RootDir => parts.push(component),
+      Component::CurDir => {}
+      Component::Normal(_) => parts.push(component),
+      Component::ParentDir => {
+        if matches!(parts.last(), Some(Component::Normal(_))) {
+          parts.pop();
+        } else if !parts
+          .iter()
+          .any(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+        {
+          parts.push(component);
+        }
+      }
+    }
+  }
+  let mut out = PathBuf::new();
+  for part in parts {
+    out.push(part.as_os_str());
+  }
+  out
+}
+
+fn resolve_local_root_with(
+  raw: &str,
+  canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+) -> Result<PathBuf, String> {
+  if raw.trim().is_empty() {
+    return Err("源路径不能为空".into());
+  }
+  if raw.contains('\0') {
+    return Err("路径包含非法片段".into());
+  }
+  let selected_root = PathBuf::from(raw);
+  match canonicalize(&selected_root) {
+    Ok(canonical) => {
+      let meta = fs::metadata(&canonical).map_err(|e| format!("无法解析路径: {e}"))?;
+      if !meta.is_dir() {
+        return Err("源路径不是目录".into());
+      }
+      Ok(canonical)
+    }
+    Err(_) => {
+      // Some Windows virtual/mounted drives (e.g. cloud PC mounts) support metadata/read_dir
+      // while GetFinalPathNameByHandleW (canonicalize) fails with os error 2.
+      let meta = fs::metadata(&selected_root).map_err(|e| format!("无法解析路径: {e}"))?;
+      if !meta.is_dir() {
+        return Err("源路径不是目录".into());
+      }
+      let absolute = if selected_root.is_absolute() {
+        selected_root
+      } else {
+        std::env::current_dir()
+          .map_err(|e| format!("无法解析路径: {e}"))?
+          .join(&selected_root)
+      };
+      let normalized = normalize_lexical(&absolute);
+      let normalized_meta = fs::metadata(&normalized).map_err(|e| format!("无法解析路径: {e}"))?;
+      if !normalized_meta.is_dir() {
+        return Err("源路径不是目录".into());
+      }
+      Ok(normalized)
+    }
+  }
+}
+
+/// Resolve a local source root directory. Falls back to lexical normalization
+/// when `canonicalize()` fails on virtual/mounted drives that still support `metadata()`.
+pub fn resolve_local_root(raw: &str) -> Result<PathBuf, String> {
+  resolve_local_root_with(raw, |path| fs::canonicalize(path))
+}
+
 /// Validate every descendant without following symlinks. The selected root itself
 /// may be a symlink; its canonical directory is the boundary for this source.
 pub fn resolve_local_path(
@@ -14,13 +90,9 @@ pub fn resolve_local_path(
   input: &str,
   allow_leaf_link: bool,
 ) -> Result<PathBuf, String> {
-  let selected_root = PathBuf::from(source.as_local_path()?);
-  let root = selected_root
-    .canonicalize()
-    .map_err(|e| format!("无法解析路径: {e}"))?;
-  if !root.is_dir() {
-    return Err("源路径不是目录".into());
-  }
+  let raw_root = source.as_local_path()?;
+  let selected_root = PathBuf::from(raw_root);
+  let root = resolve_local_root(raw_root)?;
   crate::path_utils::normalize_relative_safe(input)?;
   let relative = if Path::new(input).is_absolute() {
     Path::new(input)
@@ -94,9 +166,7 @@ pub fn list_directory(source: &SourceConfig, dir_path: &str) -> Result<Vec<FileE
     return Err("不是目录".into());
   }
 
-  let root = PathBuf::from(source.as_local_path()?)
-    .canonicalize()
-    .map_err(|e| format!("无法解析路径: {e}"))?;
+  let root = resolve_local_root(source.as_local_path()?)?;
   let mut entries = Vec::new();
 
   for item in fs::read_dir(&abs).map_err(|e| format!("读取目录失败: {e}"))? {
@@ -132,7 +202,12 @@ pub fn list_directory(source: &SourceConfig, dir_path: &str) -> Result<Vec<FileE
 pub fn list_directory_relative(root: &str, relative: &str) -> Result<Vec<FileEntry>, String> {
   let source = SourceConfig::Local { path: root.into() };
   let abs = resolve_local_abs(&source, relative)?;
-  match fs::symlink_metadata(&abs) {
+  let root_meta = if relative.is_empty() {
+    fs::metadata(&abs)
+  } else {
+    fs::symlink_metadata(&abs)
+  };
+  match root_meta {
     Ok(meta) if meta.is_dir() => {}
     Ok(_) => return Err("不是目录".into()),
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -214,11 +289,7 @@ pub fn rename_file(
   }
 
   let old_path = resolve_local_path(source, old_relative, true)?;
-  if old_path
-    == PathBuf::from(source.as_local_path()?)
-      .canonicalize()
-      .map_err(|e| e.to_string())?
-  {
+  if old_path == resolve_local_root(source.as_local_path()?)? {
     return Err("无法重命名根目录".into());
   }
   let parent_rel = {
@@ -251,11 +322,7 @@ pub fn delete_file(
   }
   let _ = is_directory; // Determine the actual type instead of trusting IPC.
   let abs = resolve_local_path(source, relative, true)?;
-  if abs
-    == PathBuf::from(source.as_local_path()?)
-      .canonicalize()
-      .map_err(|e| e.to_string())?
-  {
+  if abs == resolve_local_root(source.as_local_path()?)? {
     return Err("不允许删除根目录".into());
   }
   let meta = fs::symlink_metadata(&abs).map_err(|e| format!("读取文件信息失败: {e}"))?;
@@ -370,6 +437,46 @@ mod tests {
       TestDir(std::env::temp_dir().join(format!("simple-diff-path-{}", uuid::Uuid::new_v4())));
     fs::create_dir(&dir.0).unwrap();
     dir
+  }
+
+  #[test]
+  fn normalize_lexical_resolves_dots_without_escaping_root() {
+    assert_eq!(
+      normalize_lexical(Path::new("/a/./b/../c")),
+      PathBuf::from("/a/c")
+    );
+    assert_eq!(
+      normalize_lexical(Path::new("/../../a/b")),
+      PathBuf::from("/a/b")
+    );
+  }
+
+  #[test]
+  fn resolve_local_root_falls_back_when_canonicalize_fails_on_existing_dir() {
+    let dir = test_dir();
+    let child = dir.0.join("mount");
+    fs::create_dir(&child).unwrap();
+    let file = dir.0.join("plain.txt");
+    fs::write(&file, "hi").unwrap();
+    let missing = dir.0.join("does-not-exist");
+    let dotty = child.join(".").join("..").join("mount");
+
+    let fail_not_found = |_: &Path| {
+      Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "simulated os error 2",
+      ))
+    };
+
+    let resolved = resolve_local_root_with(&dotty.to_string_lossy(), fail_not_found).unwrap();
+    assert_eq!(resolved, normalize_lexical(&child));
+
+    let missing_err =
+      resolve_local_root_with(&missing.to_string_lossy(), fail_not_found).unwrap_err();
+    assert!(missing_err.contains("无法解析路径"), "{missing_err}");
+
+    let file_err = resolve_local_root_with(&file.to_string_lossy(), fail_not_found).unwrap_err();
+    assert_eq!(file_err, "源路径不是目录");
   }
 
   #[test]

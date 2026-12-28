@@ -42,9 +42,7 @@ pub fn resolve_allowed_remote(root: &str, file_path: &str) -> Result<String, Str
 pub fn relative_under_source(source: &SourceConfig, file_path: &str) -> Result<String, String> {
   let abs = resolve_allowed_source_path(source, file_path)?;
   let root = match source {
-    SourceConfig::Local { path } => std::path::PathBuf::from(path)
-      .canonicalize()
-      .map_err(|e| format!("无法解析路径: {e}"))?
+    SourceConfig::Local { path } => crate::files::resolve_local_root(path)?
       .to_string_lossy()
       .replace('\\', "/"),
     SourceConfig::Sftp { path, .. } => {
